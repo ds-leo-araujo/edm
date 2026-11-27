@@ -1,0 +1,136 @@
+diff --git a/dnnlib/util.py b/dnnlib/util.py
+index b7f9c01..134db92 100644
+--- a/dnnlib/util.py
++++ b/dnnlib/util.py
+@@ -28,7 +28,14 @@ import urllib
+ import urllib.request
+ import uuid
+ 
+-from distutils.util import strtobool
++try:
++    from distutils.util import strtobool
++except ImportError:  # [PROJETO] Python>=3.12 removeu distutils
++    def strtobool(val):
++        val = val.lower()
++        if val in ('y', 'yes', 't', 'true', 'on', '1'): return 1
++        if val in ('n', 'no', 'f', 'false', 'off', '0'): return 0
++        raise ValueError(f'invalid truth value {val!r}')
+ from typing import Any, List, Tuple, Union, Optional
+ 
+ 
+diff --git a/fid.py b/fid.py
+index fd09e6f..cfbdfcf 100644
+--- a/fid.py
++++ b/fid.py
+@@ -81,7 +81,8 @@ def calculate_inception_stats(
+ 
+ def calculate_fid_from_inception_stats(mu, sigma, mu_ref, sigma_ref):
+     m = np.square(mu - mu_ref).sum()
+-    s, _ = scipy.linalg.sqrtm(np.dot(sigma, sigma_ref), disp=False)
++    s = scipy.linalg.sqrtm(np.dot(sigma, sigma_ref))  # [PROJETO] sem disp= (SciPy novo)
++    s = s[0] if isinstance(s, tuple) else s
+     fid = m + np.trace(sigma + sigma_ref - s * 2)
+     return float(np.real(fid))
+ 
+diff --git a/generate.py b/generate.py
+index 45c1241..438328d 100644
+--- a/generate.py
++++ b/generate.py
+@@ -59,6 +59,73 @@ def edm_sampler(
+ 
+     return x_next
+ 
++#----------------------------------------------------------------------------
++# [PROJETO] Intervenção: sampler multistep de Adams-Bashforth de 2a ordem (AB2).
++# Mesma EDO de fluxo de probabilidade e mesma discretização {t_i} do edm_sampler,
++# mas cada passo usa UMA avaliação da rede (NFE = num_steps), reaproveitando a
++# derivada do passo anterior, em vez das DUAS avaliações do Heun (NFE = 2N-1).
++# Fórmula com passo variável (h_i = t_{i+1} - t_i):
++#   x_{i+1} = x_i + h_i * [(1 + r) d_i - r d_{i-1}],   r = h_i / (2 h_{i-1})
++# Com order=1 o mesmo código vira o Euler (referência de 1a ordem).
++
++def ab2_sampler(
++    net, latents, class_labels=None, randn_like=torch.randn_like,
++    num_steps=18, sigma_min=0.002, sigma_max=80, rho=7, order=2, **unused_kwargs,
++):
++    sigma_min = max(sigma_min, net.sigma_min)
++    sigma_max = min(sigma_max, net.sigma_max)
++    step_indices = torch.arange(num_steps, dtype=torch.float64, device=latents.device)
++    t_steps = (sigma_max ** (1 / rho) + step_indices / (num_steps - 1) * (sigma_min ** (1 / rho) - sigma_max ** (1 / rho))) ** rho
++    t_steps = torch.cat([net.round_sigma(t_steps), torch.zeros_like(t_steps[:1])]) # t_N = 0
++
++    x_next = latents.to(torch.float64) * t_steps[0]
++    d_prev, h_prev = None, None
++    for i, (t_cur, t_next) in enumerate(zip(t_steps[:-1], t_steps[1:])): # 0, ..., N-1
++        x_cur = x_next
++        denoised = net(x_cur, t_cur, class_labels).to(torch.float64)    # única NFE do passo
++        d_cur = (x_cur - denoised) / t_cur
++        h = t_next - t_cur
++        if order == 1 or d_prev is None:
++            x_next = x_cur + h * d_cur                                   # 1o passo: Euler
++        else:
++            r = h / (2 * h_prev)
++            x_next = x_cur + h * ((1 + r) * d_cur - r * d_prev)          # AB2 (passo variável)
++        d_prev, h_prev = d_cur, h
++    return x_next
++
++#----------------------------------------------------------------------------
++# [PROJETO] Variante extra: DPM-Solver++(2M) (Lu et al., 2022) escrito na
++# parametrização do EDM (x = y + sigma*n). Também é multistep (NFE = num_steps),
++# mas extrapola a predição do dado D(x) no tempo log(sigma) em vez de d(x) em sigma.
++
++def dpmpp2m_sampler(
++    net, latents, class_labels=None, randn_like=torch.randn_like,
++    num_steps=18, sigma_min=0.002, sigma_max=80, rho=7, **unused_kwargs,
++):
++    sigma_min = max(sigma_min, net.sigma_min)
++    sigma_max = min(sigma_max, net.sigma_max)
++    step_indices = torch.arange(num_steps, dtype=torch.float64, device=latents.device)
++    t_steps = (sigma_max ** (1 / rho) + step_indices / (num_steps - 1) * (sigma_min ** (1 / rho) - sigma_max ** (1 / rho))) ** rho
++    t_steps = torch.cat([net.round_sigma(t_steps), torch.zeros_like(t_steps[:1])]) # t_N = 0
++
++    x_next = latents.to(torch.float64) * t_steps[0]
++    denoised_prev, h_prev = None, None
++    for i, (t_cur, t_next) in enumerate(zip(t_steps[:-1], t_steps[1:])):
++        x_cur = x_next
++        denoised = net(x_cur, t_cur, class_labels).to(torch.float64)
++        if t_next == 0:
++            x_next = denoised                                            # último passo: x_0 = D(x)
++            break
++        h = torch.log(t_cur / t_next)
++        if denoised_prev is None:
++            denoised_hat = denoised
++        else:
++            r = h_prev / h
++            denoised_hat = (1 + 1 / (2 * r)) * denoised - (1 / (2 * r)) * denoised_prev
++        x_next = (t_next / t_cur) * x_cur + (1 - t_next / t_cur) * denoised_hat
++        denoised_prev, h_prev = denoised, h
++    return x_next
++
+ #----------------------------------------------------------------------------
+ # Generalized ablation sampler, representing the superset of all sampling
+ # methods discussed in the paper.
+@@ -230,12 +297,13 @@ def parse_int_list(s):
+ @click.option('--S_max', 'S_max',          help='Stoch. max noise level', metavar='FLOAT',                          type=click.FloatRange(min=0), default='inf', show_default=True)
+ @click.option('--S_noise', 'S_noise',      help='Stoch. noise inflation', metavar='FLOAT',                          type=float, default=1, show_default=True)
+ 
++@click.option('--sampler', 'sampler_name', help='[PROJETO] Sampler principal', metavar='edm|ab2|dpmpp2m', type=click.Choice(['edm', 'ab2', 'dpmpp2m']), default='edm', show_default=True)
+ @click.option('--solver',                  help='Ablate ODE solver', metavar='euler|heun',                          type=click.Choice(['euler', 'heun']))
+ @click.option('--disc', 'discretization',  help='Ablate time step discretization {t_i}', metavar='vp|ve|iddpm|edm', type=click.Choice(['vp', 've', 'iddpm', 'edm']))
+ @click.option('--schedule',                help='Ablate noise schedule sigma(t)', metavar='vp|ve|linear',           type=click.Choice(['vp', 've', 'linear']))
+ @click.option('--scaling',                 help='Ablate signal scaling s(t)', metavar='vp|none',                    type=click.Choice(['vp', 'none']))
+ 
+-def main(network_pkl, outdir, subdirs, seeds, class_idx, max_batch_size, device=torch.device('cuda'), **sampler_kwargs):
++def main(network_pkl, outdir, subdirs, seeds, class_idx, max_batch_size, sampler_name='edm', device=torch.device('cuda'), **sampler_kwargs):
+     """Generate random images using the techniques described in the paper
+     "Elucidating the Design Space of Diffusion-Based Generative Models".
+ 
+@@ -291,6 +359,8 @@ def main(network_pkl, outdir, subdirs, seeds, class_idx, max_batch_size, device=
+         sampler_kwargs = {key: value for key, value in sampler_kwargs.items() if value is not None}
+         have_ablation_kwargs = any(x in sampler_kwargs for x in ['solver', 'discretization', 'schedule', 'scaling'])
+         sampler_fn = ablation_sampler if have_ablation_kwargs else edm_sampler
++        if sampler_name != 'edm': # [PROJETO]
++            sampler_fn = {'ab2': ab2_sampler, 'dpmpp2m': dpmpp2m_sampler}[sampler_name]
+         images = sampler_fn(net, latents, class_labels, randn_like=rnd.randn_like, **sampler_kwargs)
+ 
+         # Save images.
