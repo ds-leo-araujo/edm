@@ -81,7 +81,8 @@ def calculate_inception_stats(
 
 def calculate_fid_from_inception_stats(mu, sigma, mu_ref, sigma_ref):
     m = np.square(mu - mu_ref).sum()
-    s, _ = scipy.linalg.sqrtm(np.dot(sigma, sigma_ref), disp=False)
+    s = scipy.linalg.sqrtm(np.dot(sigma, sigma_ref))  # [PROJETO] sem disp= (SciPy novo)
+    s = s[0] if isinstance(s, tuple) else s
     fid = m + np.trace(sigma + sigma_ref - s * 2)
     return float(np.real(fid))
 
